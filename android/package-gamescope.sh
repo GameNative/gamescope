@@ -82,6 +82,9 @@ XTREE_BIN="$GNDRM_REL/gn-xtree-probe"
 SCALE_BIN="$GNDRM_REL/gn-scaling-mode"
 ACTIVATE_EXE="$GNDRM_DIR/target/win32/gn-activate.exe"
 LSFG_SO="$GNDRM_REL/liblsfg_engine.so"
+# The in-game upscaler's layer: opened by the guest's Vulkan loader when the app
+# names it in VK_INSTANCE_LAYERS, never by gamescope's own instance.
+LAYER_SO="$GNDRM_REL/libVkLayer_gamescope_npu.so"
 
 # --- prerequisites ----------------------------------------------------------
 [ -x "$GAMESCOPE_BIN" ] || bash "$GS_DIR/android/build-gamescope.sh"
@@ -117,13 +120,13 @@ bash "$GNDRM_DIR/tools/build-android.sh" \
 bash "$GNDRM_DIR/tools/build-gn-activate.sh" \
     || { echo "error: build-gn-activate.sh failed" >&2; exit 1; }
 
-for f in "$GAMESCOPE_BIN" "$REAPER_BIN" "$SHIM_SO" "$DRM_SO" "$ICD_SO" "$LSFG_SO" "$DMTEST_BIN" "$WSITEST_BIN" "$XTREE_BIN" "$SCALE_BIN" "$ACTIVATE_EXE"; do
+for f in "$GAMESCOPE_BIN" "$REAPER_BIN" "$SHIM_SO" "$DRM_SO" "$ICD_SO" "$LSFG_SO" "$LAYER_SO" "$DMTEST_BIN" "$WSITEST_BIN" "$XTREE_BIN" "$SCALE_BIN" "$ACTIVATE_EXE"; do
     [ -e "$f" ] || { echo "error: missing $f" >&2; exit 1; }
 done
 # An artifact older than FRESH_MARK was not written by the run above: either the
 # builders did nothing for it, or one of them failed on a tree whose artifact is
 # still the old one. Either way the payload must not carry it.
-for f in "$SHIM_SO" "$DRM_SO" "$ICD_SO" "$LSFG_SO"; do
+for f in "$SHIM_SO" "$DRM_SO" "$ICD_SO" "$LSFG_SO" "$LAYER_SO"; do
     [ "$f" -nt "$FRESH_MARK" ] \
         || { echo "error: $f was not rebuilt by this run (stale, or the build failed)" >&2; exit 1; }
 done
@@ -421,6 +424,15 @@ resolve_libs "$STAGE/lib/libadrenotools_gamescope.so" \
 # create. A leaf library — static libc++, so its only NEEDEDs are libc/libdl/libm
 # and the resolver above has nothing to vendor for it.
 cp "$GNDRM_REL/liblsfg_engine.so" "$STAGE/lib/liblsfg_engine.so"
+
+# The in-game upscaler's layer. It is not in a layer directory and not in the
+# ICD: the app writes the manifest at launch (its library_path is a device path)
+# and puts this directory on the guest's VK_LAYER_PATH, naming the layer in
+# VK_INSTANCE_LAYERS. That is why nothing here is under share/vulkan — an
+# implicit layer in a directory gamescope inherits would load into gamescope's own
+# device too, and its vkCreateDevice augmentation is the doc 17 failure mode.
+# Leaf library like the LSFG engine: static libc, so no vendored dependency.
+cp "$LAYER_SO" "$STAGE/lib/libVkLayer_gamescope_npu.so"
 
 # --- guest smoke-test clients (04 §4.4) ---------------------------------------
 # bin/gn-dmabuf-test: client-dmabuf output-half smoke test; bin/gn-wsi-test:
