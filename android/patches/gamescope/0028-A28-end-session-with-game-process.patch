@@ -6,6 +6,12 @@ child alone keeps the session alive after the game quits. The reaper watches the
 guest images instead — a .exe named by argv[0] or argv[1] outside wine's windows
 directory — and ends the session when none is left.
 
+An x86-64 wine process is started through a chain of host loaders, and its host
+command line keeps them: `linker64 FEX wine64-preloader wine64-preloader wine64
+C:\Games\Game.exe`. The image is then the first argument after the chain
+(the system linker, FEX and wine's loaders), provided the chain went through
+wine; the same .exe rule applies to it.
+
 A guest is usually started by path, but a launcher may start the game by name
 alone ("Control_DX11.exe"), and a bare name does not say where the image lives.
 Wine starts a child in the Unix directory that is its Windows current directory,
@@ -212,7 +218,7 @@ index 083aaf6..483ee7f 100644
              if ( bRespawn )
              {
 diff --git a/src/Utils/Process.cpp b/src/Utils/Process.cpp
-index 7333229..d21171d 100644
+index 7333229..a48d406 100644
 --- a/src/Utils/Process.cpp
 +++ b/src/Utils/Process.cpp
 @@ -5,18 +5,22 @@
@@ -238,7 +244,7 @@ index 7333229..d21171d 100644
  #include <sys/wait.h>
  #if defined(__linux__)
  #if HAVE_LIBCAP
-@@ -142,6 +146,286 @@
+@@ -142,6 +146,322 @@ namespace gamescope::Process
          return false;
      }
  
@@ -353,6 +359,38 @@ index 7333229..d21171d 100644
 +        return !sResolved.empty() && !IsUnderWindowsDirectory( sResolved.c_str() );
 +    }
 +
++    template <size_t N>
++    static bool IsNamed( const char *pszBase, const char *const ( &ppszNames )[ N ] )
++    {
++        for ( const char *pszName : ppszNames )
++        {
++            if ( strcmp( pszBase, pszName ) == 0 )
++                return true;
++        }
++        return false;
++    }
++
++    // An x86-64 wine process runs through a chain of host loaders, each of which
++    // starts the program named by its next argument: `linker64 FEX
++    // wine64-preloader wine64-preloader wine64 C:\Games\Game.exe`. Its image is
++    // the argument after that chain, provided the chain went through wine.
++    static const char *ImageAfterLoaderChain( const char *pszCmdline, size_t nLength )
++    {
++        static const char *const ppszHostLoaders[] = { "linker", "linker64", "FEX", "FEXInterpreter", "FEXLoader" };
++        static const char *const ppszWineLoaders[] = { "wine", "wine64", "wine-preloader", "wine64-preloader" };
++
++        bool bWine = false;
++        for ( const char *p = pszCmdline; p < pszCmdline + nLength; p += strlen( p ) + 1 )
++        {
++            const char *pszBase = Basename( p );
++            if ( IsNamed( pszBase, ppszWineLoaders ) )
++                bWine = true;
++            else if ( !IsNamed( pszBase, ppszHostLoaders ) )
++                return bWine ? p : nullptr;
++        }
++        return nullptr;
++    }
++
 +    bool IsGuestProcess( pid_t nPid )
 +    {
 +        if ( nPid <= 0 )
@@ -367,7 +405,7 @@ index 7333229..d21171d 100644
 +        defer( fclose( pCmdlineFile ) );
 +
 +        // cmdline is NUL-separated; keep the bytes and the read length so the
-+        // matcher can walk argv[0]/argv[1] without over-reading.
++        // matcher can walk the arguments without over-reading.
 +        char szCmdline[ PATH_MAX ] = {};
 +        size_t nRead = fread( szCmdline, 1, sizeof( szCmdline ) - 1, pCmdlineFile );
 +        szCmdline[ nRead ] = '\0';
@@ -376,7 +414,11 @@ index 7333229..d21171d 100644
 +            return true;
 +
 +        const char *pszNul = (const char *) memchr( szCmdline, '\0', nRead );
-+        return pszNul && pszNul + 1 < szCmdline + nRead && IsGuestImage( nPid, pszNul + 1 );
++        if ( pszNul && pszNul + 1 < szCmdline + nRead && IsGuestImage( nPid, pszNul + 1 ) )
++            return true;
++
++        const char *pszImage = ImageAfterLoaderChain( szCmdline, nRead );
++        return pszImage && IsGuestImage( nPid, pszImage );
 +    }
 +
 +    bool IsGuestProcessRunning()
@@ -525,15 +567,19 @@ index 7333229..d21171d 100644
      void KillProcessTree( std::vector<pid_t> nPids, int nSignal )
      {
          for ( pid_t nPid : nPids )
+diff --git a/src/Utils/Process.h b/src/Utils/Process.h
+index 2208dae..c73c7cc 100644
 --- a/src/Utils/Process.h
 +++ b/src/Utils/Process.h
-@@ -16,6 +16,34 @@ namespace gamescope::Process
+@@ -16,6 +16,36 @@ namespace gamescope::Process
      // Matches against comm, which the kernel truncates to 15 chars.
      bool IsProcessRunning( const char *pszComm );
  
 +    // True while a guest image is running: a process whose command line names a
 +    // .exe outside wine's own windows directory as its program (argv[0]) or as
-+    // wine's argument (argv[1]). A name without a path is resolved in the
++    // wine's argument (argv[1]), or as the first argument after a chain of
++    // host loaders that went through wine (an x86-64 wine process started as
++    // `linker64 FEX ... wine64 Game.exe`). A name without a path is resolved in the
 +    // process's working directory, where wine starts a child and where a
 +    // launcher's bare "Game.exe" is found; a name that is not there is wine's
 +    // own. Wine's builtins (explorer, services, and the rest of drive_c/windows)
