@@ -1,0 +1,111 @@
+A58 -- a driver that aborts in its compiler gets a small precompile, run first
+
+The eager pipeline precompile walks the whole matrix: every shader type across
+eight layer counts, three YCbCr masks and two blur layers, 144 compiles of
+gamescope's own shaders. It is an optimisation - `CVulkanDevice::pipeline()`
+compiles any configuration it does not find - but it is the largest burst of work
+the compositor ever asks a driver's compiler to do, and it runs on a worker
+thread that races the compositor's first frames on the same device.
+
+A Qualcomm vendor blob does not survive it. On Adreno 830 with qcom-849, roughly
+one launch in three aborts inside libllvm-qgl.so: `Scudo ERROR: corrupted chunk
+header` at scudo::Allocator::deallocate, or SIGSEGV on a pointer that corruption
+produced. Both land in the compiler, so neither can be caught or handled here,
+and either one ends the session before a guest frame exists. The same binary is
+not mapped at all when the session runs Turnip, which is why the crash has only
+ever appeared on the vendor driver.
+
+Bounding the matrix alone was measured and is not enough: with 144 compiles cut
+to 9 the abort still happened, so what matters is not only how much is compiled
+but that it is compiled while the compositor is starting. On such a driver the
+eager set is therefore both bounded - one layer, no YCbCr input, one pipeline per
+shader type - and completed here, in `BInit`, before anything else touches the
+device. Everything else compiles on first use. A driver that is not Qualcomm's
+keeps the worker and the full matrix untouched.
+
+Logs: "pipeline precompile: this driver's compiler aborts under the full matrix;
+compiling one layer with no YCbCr before the first frame, the rest on first use".
+
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -1019,6 +1019,10 @@
+ private:
+ 	std::vector<VkExtensionProperties> m_supportedExts;
+ 	std::jthread m_pipelineThread;
++	// Set when this driver's compiler corrupts its own heap under the eager
++	// pipeline precompile: the matrix is bounded and compiled before anything else
++	// touches the device (see compileAllPipelines).
++	bool m_bBoundPrecompile = false;
+ };
+ 
+ struct TextureState
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -343,7 +343,33 @@
+ 
+ 	m_bInitialized = true;
+ 
+-	m_pipelineThread = std::jthread([this](std::stop_token st){compileAllPipelines(st);});
++	// Driver properties are core in 1.2; on a 1.1 device they need the extension.
++	// Same condition `logDeviceLimits` uses to decide whether it may chain them.
++	if ( !m_bVulkan11 || hasDeviceExtension( VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME ) )
++	{
++		VkPhysicalDeviceDriverProperties driverProps = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
++		};
++		VkPhysicalDeviceProperties2 props2 = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++			.pNext = &driverProps,
++		};
++		vk.GetPhysicalDeviceProperties2( physDev(), &props2 );
++		m_bBoundPrecompile = driverProps.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
++	}
++
++	if ( m_bBoundPrecompile )
++	{
++		// A Qualcomm blob corrupts its own heap under the full matrix, and the abort
++		// lands in the compiler where it cannot be caught. Compile the small set
++		// here, before anything else touches the device, rather than racing a worker
++		// against the compositor's first frames.
++		compileAllPipelines( std::stop_token{} );
++	}
++	else
++	{
++		m_pipelineThread = std::jthread([this](std::stop_token st){compileAllPipelines(st);});
++	}
+ 
+ 	g_reshadeManager.init(this);
+ 
+@@ -1689,6 +1715,15 @@
+ {
+ 	pthread_setname_np( pthread_self(), "gamescope-shdr" );
+ 
++	// The full matrix is an optimisation, not a requirement: `pipeline()` compiles
++	// any configuration it does not find. A vendor compiler that corrupts its own
++	// heap while walking the whole matrix turns that optimisation into a crash that
++	// costs the session, and the abort lands in the compiler, not here — it cannot
++	// be caught. So on such a driver the eager set is restricted to a single layer
++	// with no YCbCr input: the configuration a plain composite uses, one pipeline
++	// per shader type, and everything else compiles on first use.
++	const bool bBoundEagerSet = m_bBoundPrecompile;
++
+ 	std::array<PipelineInfo_t, SHADER_TYPE_COUNT> pipelineInfos;
+ #define SHADER(type, layer_count, max_ycbcr, blur_layers) pipelineInfos[SHADER_TYPE_##type] = {SHADER_TYPE_##type, layer_count, max_ycbcr, blur_layers}
+ 	SHADER(BLIT, k_nMaxLayers, k_nMaxYcbcrMask_ToPreCompile, 1);
+@@ -1705,9 +1740,16 @@
+ 	uint32_t compiledOk = 0;
+ 	uint32_t compiledFailed = 0;
+ 
++	if ( bBoundEagerSet )
++		vk_log.infof( "pipeline precompile: this driver's compiler aborts under the full matrix; compiling one layer with no YCbCr before the first frame, the rest on first use" );
++
+ 	for (auto& info : pipelineInfos) {
+ 		for (uint32_t layerCount = 1; layerCount <= info.layerCount; layerCount++) {
++			if (bBoundEagerSet && layerCount > 1)
++				break;
+ 			for (uint32_t ycbcrMask = 0; ycbcrMask < info.ycbcrMask; ycbcrMask++) {
++				if (bBoundEagerSet && ycbcrMask > 0)
++					break;
+ 				for (uint32_t blur_layers = 1; blur_layers <= info.blurLayerCount; blur_layers++) {
+ 					if (ycbcrMask >= (1u << (layerCount + 1)))
+ 						continue;
