@@ -1,0 +1,53 @@
+A56 -- dma-buf export is an optimisation, not a prerequisite
+
+gamescope pushed VK_EXT_external_memory_dma_buf into the device extension list
+unconditionally, then failed the whole session when the driver did not enumerate
+it: "Missing required extension: VK_EXT_external_memory_dma_buf", vkCreateDevice
+refused, no first frame. A Qualcomm blob (qcom-849, Adreno 830) enumerates
+VK_KHR_external_memory_fd, VK_ANDROID_external_memory_android_hardware_buffer and
+no dma-buf extension, so every session on it died at device create.
+
+The extension carries no entry point of its own. It only makes the DMA_BUF handle
+type valid for vkGetMemoryFdKHR and vkAllocateMemory, and on the GameNative route
+neither call reaches the driver for a scan-out image:
+
+- the scan-out image is the pool buffer, and the ICD
+  (libadrenotools_gamescope.so) answers vkGetMemoryFdKHR for it by duplicating the
+  descriptor the daemon already handed it -- the handle type is not even read;
+- an import of that buffer as a dma-buf (VkImportMemoryFdInfoKHR with the DMA_BUF
+  handle type) is rewritten into an AHardwareBuffer import by the same ICD.
+
+So the name is asked for only when the driver lists it, exactly as
+VK_KHR_present_id and VK_KHR_present_wait already are. When it is absent, dma-buf
+export stays unavailable -- PipeWire capture and NV12 streaming, neither of which
+the route uses -- and one line says so at start.
+
+Logs: "VK_EXT_external_memory_dma_buf not available, dma-buf export stays
+unavailable (the pool buffer presents by its own fd)".
+
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -712,7 +712,21 @@
+ 	}
+ 
+ 	enabledExtensions.push_back( VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME );
+-	enabledExtensions.push_back( VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME );
++	// A56 -- VK_EXT_external_memory_dma_buf is an optimisation, not a
++	// prerequisite. It adds no entry point of its own: it only makes the DMA_BUF
++	// handle type valid for vkGetMemoryFdKHR and vkAllocateMemory. On Android the
++	// scan-out image is the pool buffer, and the ICD (libadrenotools_gamescope.so)
++	// answers vkGetMemoryFdKHR for it from the descriptor the daemon already gave
++	// it, and rewrites a dma-buf import of that buffer into an AHardwareBuffer
++	// import, so neither call reaches the driver for that image. A driver can
++	// therefore carry the whole route without the name -- a Qualcomm blob
++	// enumerates VK_KHR_external_memory_fd and the AHardwareBuffer extension and
++	// no dma-buf one. Requiring the name made the list check below fail on it and
++	// aborted vkCreateDevice, which ends the session before the first frame.
++	if ( hasDeviceExtension( VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME ) )
++		enabledExtensions.push_back( VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME );
++	else
++		vk_log.infof( "VK_EXT_external_memory_dma_buf not available, dma-buf export stays unavailable (the pool buffer presents by its own fd)" );
+ 
+ 	enabledExtensions.push_back( VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME );
+ 
