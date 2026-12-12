@@ -1,0 +1,104 @@
+A57 -- a flippable image only asks for an export the device can perform
+
+A56 stopped gamescope requiring VK_EXT_external_memory_dma_buf at device create.
+The next gate is its use: every flippable image was also exported, and its memory
+allocated with VkExportMemoryAllocateInfo asking for the DMA_BUF handle type. A
+driver without that extension refuses the allocation, so gamescope aborted on the
+1920x1080 blank output it makes at start:
+
+    [gamescope] [Error] vulkan: vkAllocateMemory failed (VkResult: -1)
+    vulkan_create_flat_texture: assertion "bRes" failed
+
+The export *request* is now tied to the device advertising the extension, and one
+line reports which way it went at start. The flippable flag itself stays set: it is
+what makes the image external and its allocation dedicated, and the ICD keys the
+memory it imports on that -- an allocation without VkMemoryDedicatedAllocateInfo
+leaves it unable to tell which image the memory is for, and the driver is handed a
+zero size instead (measured: kgsl_sharedmem_alloc() failed, Allocation size: 0 KB).
+An image the device cannot export is still a usable image; it simply cannot be
+handed to the backend as a dma-buf. A GameNative session scans out the pool buffer
+instead, which is the whole point of the direct present route.
+
+Logs: "physical device supports/does not support dma-buf export".
+
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -495,9 +495,13 @@
+ 
+ 		if ( strcmp(ext.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0 )
+ 			supportsHDRMetadata = true;
++
++		if ( strcmp(ext.extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0 )
++			m_bSupportsDmaBufExport = true;
+ 	}
+ 
+ 	vk_log.infof( "physical device %s DRM format modifiers", m_bSupportsModifiers ? "supports" : "does not support" );
++	vk_log.infof( "physical device %s dma-buf export", m_bSupportsDmaBufExport ? "supports" : "does not support" );
+ 
+ 	if ( !hasDrmProps ) {
+ 		// This could happen when e.g. running the lavapipe driver
+@@ -2754,6 +2758,13 @@
+ 
+ 	if ( flags.bFlippable == true )
+ 	{
++		// A57: a flippable image is normally also an exported one -- its fd is
++		// what the backend scans out. The flag stays set on a device that cannot
++		// export: it is what makes the image external and its allocation
++		// dedicated, and the ICD keys the memory it imports on exactly that
++		// (without VkMemoryDedicatedAllocateInfo it cannot tell which image an
++		// allocation is for, and the driver is handed a zero size). Only the
++		// export *request* is dropped below.
+ 		flags.bExportable = true;
+ 	}
+ 
+@@ -3048,12 +3059,22 @@
+ 		
+ 		if ( flags.bExportable == true && pDMA == nullptr )
+ 		{
+-			// We'll export it to DRM
+-			memory_export_info = {
+-				.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+-				.pNext = std::exchange(allocInfo.pNext, &memory_export_info),
+-				.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+-			};
++			// A57: asking for the export needs VK_EXT_external_memory_dma_buf, and a
++			// driver without it refuses the allocation outright (measured on a
++			// Qualcomm blob: vkAllocateMemory returned -1 for the 1920x1080 blank
++			// output, which aborted gamescope in vulkan_create_flat_texture before
++			// the first frame). An image that cannot be exported is still a usable
++			// image; the scan-out image of a GameNative session comes from the pool,
++			// whose fd the ICD answers for itself.
++			if ( g_device.supportsDmaBufExport() )
++			{
++				// We'll export it to DRM
++				memory_export_info = {
++					.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++					.pNext = std::exchange(allocInfo.pNext, &memory_export_info),
++					.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++				};
++			}
+ 		}
+ 		
+ 		if ( pDMA != nullptr )
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -879,6 +879,8 @@
+ 	inline VkPipelineLayout pipelineLayout() {return m_pipelineLayout;}
+ 	inline int drmRenderFd() {return m_drmRendererFd;}
+ 	inline bool supportsModifiers() {return m_bSupportsModifiers;}
++	// A57: whether this device can export an image as a dma-buf.
++	inline bool supportsDmaBufExport() {return m_bSupportsDmaBufExport;}
+ 	inline uint32_t maxUniformBufferRange() {return m_uMaxUniformBufferRange;}
+ 	inline bool hasDrmPrimaryDevId() {return m_bHasDrmPrimaryDevId;}
+ 	inline dev_t primaryDevId() {return m_drmPrimaryDevId;}
+@@ -965,6 +967,8 @@
+ 	uint32_t m_uVendorID = 0;
+ 	bool m_bHasDrmPrimaryDevId = false;
+ 	bool m_bSupportsModifiers = false;
++	// A57: whether this device can export a Vulkan image as a dma-buf at all.
++	bool m_bSupportsDmaBufExport = false;
+ 	bool m_bInitialized = false;
+ 
+ 	bool m_bVulkan11 = false;
