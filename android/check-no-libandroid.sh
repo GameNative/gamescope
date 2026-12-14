@@ -12,12 +12,12 @@
 # the payload showed it, which is why this is a gate over the whole tree rather
 # than a property of the files we build here.
 #
-# The one exemption is the in-game upscaler layer. It is not loaded by any
-# process this payload runs: the app activates it through VK_INSTANCE_LAYERS on
-# the guest's environment only, and the guest is an app process, whose namespace
-# does carry libandroid.so. Its NPU path allocates an AHardwareBuffer to hand to
-# FastRPC, so the dependency is real rather than importable — and it is the guest
-# that resolves it, not gamescope.
+# This gate has no exemptions. It used to carry one for the in-game upscaler
+# layer, which legitimately links libandroid.so for AHardwareBuffer and is only
+# ever loaded by the guest — but that file no longer ships here: the app takes it
+# from its NeuralScale payload, whose manifest names that copy and only that copy.
+# With the name gone from the tree, anything that NEEDs libandroid.so is a mistake
+# again, and the check says so without a name-shaped hole in it.
 #
 # Usage: check-no-libandroid.sh <dir> [dir ...]
 set -euo pipefail
@@ -26,16 +26,12 @@ set -euo pipefail
 
 fail=0
 scanned=0
-exempt=0
 for root in "$@"; do
     [ -d "$root" ] || { echo "missing directory: $root" >&2; exit 2; }
     while IFS= read -r f; do
         [ "$(head -c4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue
         scanned=$((scanned + 1))
         if readelf -d "$f" 2>/dev/null | grep -q 'NEEDED.*\[libandroid\.so\]'; then
-            case "$(basename "$f")" in
-            libVkLayer_gamescope_npu.so) exempt=$((exempt + 1)); continue ;;
-            esac
             echo "  NEEDS libandroid.so: ${f#"$root"/}" >&2
             fail=1
         fi
@@ -47,8 +43,4 @@ if [ "$fail" -ne 0 ]; then
     echo "      libraries instead (the shim's invariant is NEEDED = libc.so libdl.so)" >&2
     exit 1
 fi
-if [ "$exempt" -gt 0 ]; then
-    echo "check-no-libandroid: $scanned ELF(s), none NEEDs libandroid.so but $exempt guest-only (libVkLayer_gamescope_npu.so)"
-else
-    echo "check-no-libandroid: $scanned ELF(s), none NEEDs libandroid.so"
-fi
+echo "check-no-libandroid: $scanned ELF(s), none NEEDs libandroid.so"
