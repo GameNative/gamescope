@@ -20,13 +20,15 @@ on each axis, and reaches the focused window as a touch does — through the
 window's offset and scale, then clamped to its surface. The step sent with a
 position is the one from the cursor to it (or from the last position while
 the pointer is locked), so a game that reads steps keeps turning its view.
-A locked pointer reads steps and keeps its cursor where it is: the first step
-after a lock starts from the cursor, and the cursor is still placed at the
-position, so the game's own cursor and gamescope's both end up at the touch.
+A locked pointer reads steps and keeps its own cursor: while one is locked the
+seat cursor follows the steps sent to it, so a position sent after them (a
+drag in mouse mode, then a touch back in touchscreen mode) starts from where
+the game's cursor is, and the cursor is still placed at the position, so the
+game's own cursor and gamescope's stay in the same place.
 ---
 
 diff --git a/src/wlserver.cpp b/src/wlserver.cpp
-index fa57e2b..cb1fa7b 100644
+index fa57e2b..01cb4dd 100644
 --- a/src/wlserver.cpp
 +++ b/src/wlserver.cpp
 @@ -43,6 +43,8 @@
@@ -121,7 +123,24 @@ index fa57e2b..cb1fa7b 100644
  	wlserver.xdg_shell = wlr_xdg_shell_create(wlserver.display, 3);
  	if (!wlserver.xdg_shell)
  	{
-@@ -3133,6 +3183,62 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
+@@ -3088,6 +3138,16 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
+ 
+ 	if ( !wlserver_apply_constraint( &dx, &dy ) )
+ 	{
++		struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
++		if ( pConstraint && pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED )
++		{
++			// A locked pointer reads the step and keeps its own cursor; the
++			// seat cursor follows it here, so a position sent next starts from
++			// where the game's cursor is (a mouse drag, a touch after it).
++			wlserver.mouse_surface_cursorx += dx;
++			wlserver.mouse_surface_cursory += dy;
++			wlserver_clampcursor();
++		}
+ 		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+ 		return;
+ 	}
+@@ -3133,6 +3193,49 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
  	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
  }
  
@@ -143,35 +162,22 @@ index fa57e2b..cb1fa7b 100644
 +	tx = std::clamp( tx, 0.0, std::max( nWidth - 0.1, 0.0 ) );
 +	ty = std::clamp( ty, 0.0, std::max( nHeight - 0.1, 0.0 ) );
 +
-+	// A game that locked the pointer reads steps and the cursor does not move:
-+	// its step is the one from the last position, not the one from the cursor.
-+	// The first position after a lock starts from the cursor, where the game
-+	// keeps its own.
-+	static double s_flLastX = 0.0, s_flLastY = 0.0;
-+	static bool s_bHaveLast = false;
-+
-+	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
-+	bool bLocked = pConstraint && pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
-+
-+	double dx = tx - ( bLocked && s_bHaveLast ? s_flLastX : wlserver.mouse_surface_cursorx );
-+	double dy = ty - ( bLocked && s_bHaveLast ? s_flLastY : wlserver.mouse_surface_cursory );
-+
-+	if ( bLocked )
-+	{
-+		s_flLastX = tx;
-+		s_flLastY = ty;
-+	}
-+	s_bHaveLast = bLocked;
++	// The step is from where the cursor is; while a pointer is locked the seat
++	// cursor follows that pointer's own cursor (wlserver_mousemotion), so the
++	// step starts from the right place after any steps sent in between.
++	double dx = tx - wlserver.mouse_surface_cursorx;
++	double dy = ty - wlserver.mouse_surface_cursory;
 +
 +	wlserver_perform_rel_pointer_motion( dx, dy );
 +
 +	if ( !wlserver_apply_constraint( &dx, &dy ) )
 +	{
 +		// A locked pointer does not follow the step, but the touch still
-+		// happened at (tx, ty): put gamescope's cursor there so the picture
-+		// stays under the finger. (A confine that stops the step leaves the
-+		// cursor where it is, as it does for a mouse.)
-+		if ( bLocked )
++		// happened at (tx, ty): put the cursor there, so the game's own cursor
++		// and gamescope's stay in the same place. (A confine that stops the
++		// step leaves the cursor where it is, as it does for a mouse.)
++		struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
++		if ( pConstraint && pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED )
 +			wlserver_mousewarp( tx, ty, time, false );
 +		else
 +			wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
