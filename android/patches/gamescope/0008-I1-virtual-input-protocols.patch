@@ -13,10 +13,20 @@ use and the same self-emit gamescope already does for its built-in
 virtual keyboard. Runs on the wayland thread, which owns wlserver state.
 Touch stays app-side-mapped to pointer for now (no upstream virtual-touch
 protocol exists).
+
+A virtual pointer has two motion requests: a step (motion) and a position
+(motion_absolute). Both are heard: a position is a place on the output, 0..1
+on each axis, and reaches the focused window as a touch does — through the
+window's offset and scale, then clamped to its surface. The step sent with a
+position is the one from the cursor to it (or from the last position while
+the pointer is locked), so a game that reads steps keeps turning its view.
+A locked pointer reads steps and keeps its cursor where it is: the first step
+after a lock starts from the cursor, and the cursor is still placed at the
+position, so the game's own cursor and gamescope's both end up at the touch.
 ---
 
 diff --git a/src/wlserver.cpp b/src/wlserver.cpp
-index fa57e2b..b1b6e36 100644
+index fa57e2b..cb1fa7b 100644
 --- a/src/wlserver.cpp
 +++ b/src/wlserver.cpp
 @@ -43,6 +43,8 @@
@@ -28,7 +38,40 @@ index fa57e2b..b1b6e36 100644
  #include <wlr/types/wlr_pointer_constraints_v1.h>
  #include <wlr/types/wlr_layer_shell_v1.h>
  #include <wlr/types/wlr_data_device.h>
-@@ -593,6 +595,27 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
+@@ -353,6 +355,15 @@ static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *d
+ 	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec);
+ }
+ 
++static void wlserver_handle_pointer_motion_absolute(struct wl_listener *listener, void *data)
++{
++	struct wlr_pointer_motion_absolute_event *event = (struct wlr_pointer_motion_absolute_event *) data;
++
++	wlserver.physical_cursor_move = true;
++
++	wlserver_mouseabsolute(event->x, event->y, event->time_msec);
++}
++
+ void wlserver_open_steam_menu( bool qam )
+ {
+ 	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( 0 );
+@@ -501,6 +512,7 @@ static void wlserver_handle_pointer_destroy(struct wl_listener *listener, void *
+ 	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, destroy );
+ 
+ 	wl_list_remove( &pointer->motion.link );
++	wl_list_remove( &pointer->motion_absolute.link );
+ 	wl_list_remove( &pointer->button.link );
+ 	wl_list_remove( &pointer->axis.link );
+ 	wl_list_remove( &pointer->frame.link );
+@@ -558,6 +570,8 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
+ 
+ 			pointer->motion.notify = wlserver_handle_pointer_motion;
+ 			wl_signal_add( &pointer->wlr->events.motion, &pointer->motion );
++			pointer->motion_absolute.notify = wlserver_handle_pointer_motion_absolute;
++			wl_signal_add( &pointer->wlr->events.motion_absolute, &pointer->motion_absolute );
+ 			pointer->button.notify = wlserver_handle_pointer_button;
+ 			wl_signal_add( &pointer->wlr->events.button, &pointer->button );
+ 			pointer->axis.notify = wlserver_handle_pointer_axis;
+@@ -593,6 +607,27 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
  
  static struct wl_listener new_input_listener = { .notify = wlserver_new_input };
  
@@ -56,7 +99,7 @@ index fa57e2b..b1b6e36 100644
  wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf)
  {
  	if (!wlr_surf)
-@@ -2285,6 +2308,21 @@ bool wlserver_init( void ) {
+@@ -2285,6 +2320,21 @@ bool wlserver_init( void ) {
  
  	wlr_data_device_manager_create(wlserver.display);
  
@@ -78,8 +121,71 @@ index fa57e2b..b1b6e36 100644
  	wlserver.xdg_shell = wlr_xdg_shell_create(wlserver.display, 3);
  	if (!wlserver.xdg_shell)
  	{
+@@ -3133,6 +3183,62 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
+ 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+ }
+ 
++// A position on the output, 0..1 on each axis, from a pointer that reports
++// positions and not steps (the host's touchscreen, through the virtual
++// pointer). It reaches the focused window as a touch does, so the cursor lands
++// where the picture was touched whatever the window's size and place.
++void wlserver_mouseabsolute( double x, double y, uint32_t time )
++{
++	assert( wlserver_is_lock_held() );
++
++	if ( wlserver.mouse_focus_surface == NULL )
++		return;
++
++	double tx = ( x * g_nOutputWidth + focusedWindowOffsetX ) * focusedWindowScaleX;
++	double ty = ( y * g_nOutputHeight + focusedWindowOffsetY ) * focusedWindowScaleY;
++
++	auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
++	tx = std::clamp( tx, 0.0, std::max( nWidth - 0.1, 0.0 ) );
++	ty = std::clamp( ty, 0.0, std::max( nHeight - 0.1, 0.0 ) );
++
++	// A game that locked the pointer reads steps and the cursor does not move:
++	// its step is the one from the last position, not the one from the cursor.
++	// The first position after a lock starts from the cursor, where the game
++	// keeps its own.
++	static double s_flLastX = 0.0, s_flLastY = 0.0;
++	static bool s_bHaveLast = false;
++
++	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
++	bool bLocked = pConstraint && pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
++
++	double dx = tx - ( bLocked && s_bHaveLast ? s_flLastX : wlserver.mouse_surface_cursorx );
++	double dy = ty - ( bLocked && s_bHaveLast ? s_flLastY : wlserver.mouse_surface_cursory );
++
++	if ( bLocked )
++	{
++		s_flLastX = tx;
++		s_flLastY = ty;
++	}
++	s_bHaveLast = bLocked;
++
++	wlserver_perform_rel_pointer_motion( dx, dy );
++
++	if ( !wlserver_apply_constraint( &dx, &dy ) )
++	{
++		// A locked pointer does not follow the step, but the touch still
++		// happened at (tx, ty): put gamescope's cursor there so the picture
++		// stays under the finger. (A confine that stops the step leaves the
++		// cursor where it is, as it does for a mouse.)
++		if ( bLocked )
++			wlserver_mousewarp( tx, ty, time, false );
++		else
++			wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
++		return;
++	}
++
++	wlserver_mousewarp( wlserver.mouse_surface_cursorx + dx, wlserver.mouse_surface_cursory + dy, time, false );
++}
++
+ void wlserver_fake_mouse_pos( double x, double y )
+ {
+ 	// Fake a pos for eg. hiding true cursor state from Steam.
 diff --git a/src/wlserver.hpp b/src/wlserver.hpp
-index 4adbd1c..a2da1d9 100644
+index 4adbd1c..b81371f 100644
 --- a/src/wlserver.hpp
 +++ b/src/wlserver.hpp
 @@ -128,6 +128,14 @@ struct wlserver_t {
@@ -97,4 +203,19 @@ index 4adbd1c..a2da1d9 100644
  		struct wlr_device *device;
  		struct wl_listener device_change_listener = {};
  
-
+@@ -231,6 +239,7 @@ struct wlserver_pointer {
+ 	struct wlr_pointer *wlr;
+ 	
+ 	struct wl_listener motion;
++	struct wl_listener motion_absolute;
+ 	struct wl_listener button;
+ 	struct wl_listener axis;
+ 	struct wl_listener frame;
+@@ -272,6 +281,7 @@ void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY );
+ void wlserver_mousemotion( double x, double y, uint32_t time );
+ void wlserver_mousehide();
+ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
++void wlserver_mouseabsolute( double x, double y, uint32_t time );
+ void wlserver_mousebutton( int button, bool press, uint32_t time );
+ void wlserver_mousewheel( double x, double y, uint32_t time );
+ bool wlserver_input_held();
