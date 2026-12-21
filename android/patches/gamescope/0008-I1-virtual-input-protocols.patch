@@ -20,10 +20,13 @@ on each axis, and reaches the focused window as a touch does — through the
 window's offset and scale, then clamped to its surface. The step sent with a
 position is the one from the cursor to it (or from the last position while
 the pointer is locked), so a game that reads steps keeps turning its view.
+A locked pointer reads steps and keeps its cursor where it is: the first step
+after a lock starts from the cursor, and the cursor is still placed at the
+position, so the game's own cursor and gamescope's both end up at the touch.
 ---
 
 diff --git a/src/wlserver.cpp b/src/wlserver.cpp
-index 3d7d123..86968b0 100644
+index fa57e2b..cb1fa7b 100644
 --- a/src/wlserver.cpp
 +++ b/src/wlserver.cpp
 @@ -43,6 +43,8 @@
@@ -51,7 +54,7 @@ index 3d7d123..86968b0 100644
  void wlserver_open_steam_menu( bool qam )
  {
  	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( 0 );
-@@ -499,6 +510,7 @@ static void wlserver_handle_pointer_destroy(struct wl_listener *listener, void *
+@@ -501,6 +512,7 @@ static void wlserver_handle_pointer_destroy(struct wl_listener *listener, void *
  	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, destroy );
  
  	wl_list_remove( &pointer->motion.link );
@@ -59,7 +62,7 @@ index 3d7d123..86968b0 100644
  	wl_list_remove( &pointer->button.link );
  	wl_list_remove( &pointer->axis.link );
  	wl_list_remove( &pointer->frame.link );
-@@ -556,6 +568,8 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
+@@ -558,6 +570,8 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
  
  			pointer->motion.notify = wlserver_handle_pointer_motion;
  			wl_signal_add( &pointer->wlr->events.motion, &pointer->motion );
@@ -68,7 +71,7 @@ index 3d7d123..86968b0 100644
  			pointer->button.notify = wlserver_handle_pointer_button;
  			wl_signal_add( &pointer->wlr->events.button, &pointer->button );
  			pointer->axis.notify = wlserver_handle_pointer_axis;
-@@ -591,6 +605,27 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
+@@ -593,6 +607,27 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
  
  static struct wl_listener new_input_listener = { .notify = wlserver_new_input };
  
@@ -96,7 +99,7 @@ index 3d7d123..86968b0 100644
  wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf)
  {
  	if (!wlr_surf)
-@@ -2263,6 +2298,21 @@ bool wlserver_init( void ) {
+@@ -2285,6 +2320,21 @@ bool wlserver_init( void ) {
  
  	wlr_data_device_manager_create(wlserver.display);
  
@@ -118,7 +121,7 @@ index 3d7d123..86968b0 100644
  	wlserver.xdg_shell = wlr_xdg_shell_create(wlserver.display, 3);
  	if (!wlserver.xdg_shell)
  	{
-@@ -3111,6 +3161,52 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
+@@ -3133,6 +3183,62 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
  	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
  }
  
@@ -142,26 +145,36 @@ index 3d7d123..86968b0 100644
 +
 +	// A game that locked the pointer reads steps and the cursor does not move:
 +	// its step is the one from the last position, not the one from the cursor.
++	// The first position after a lock starts from the cursor, where the game
++	// keeps its own.
 +	static double s_flLastX = 0.0, s_flLastY = 0.0;
 +	static bool s_bHaveLast = false;
 +
 +	struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
 +	bool bLocked = pConstraint && pConstraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED;
 +
-+	double dx = tx - ( bLocked ? s_flLastX : wlserver.mouse_surface_cursorx );
-+	double dy = ty - ( bLocked ? s_flLastY : wlserver.mouse_surface_cursory );
-+	if ( bLocked && !s_bHaveLast )
-+		dx = dy = 0.0;
++	double dx = tx - ( bLocked && s_bHaveLast ? s_flLastX : wlserver.mouse_surface_cursorx );
++	double dy = ty - ( bLocked && s_bHaveLast ? s_flLastY : wlserver.mouse_surface_cursory );
 +
-+	s_flLastX = tx;
-+	s_flLastY = ty;
-+	s_bHaveLast = true;
++	if ( bLocked )
++	{
++		s_flLastX = tx;
++		s_flLastY = ty;
++	}
++	s_bHaveLast = bLocked;
 +
 +	wlserver_perform_rel_pointer_motion( dx, dy );
 +
 +	if ( !wlserver_apply_constraint( &dx, &dy ) )
 +	{
-+		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
++		// A locked pointer does not follow the step, but the touch still
++		// happened at (tx, ty): put gamescope's cursor there so the picture
++		// stays under the finger. (A confine that stops the step leaves the
++		// cursor where it is, as it does for a mouse.)
++		if ( bLocked )
++			wlserver_mousewarp( tx, ty, time, false );
++		else
++			wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 +		return;
 +	}
 +
@@ -172,7 +185,7 @@ index 3d7d123..86968b0 100644
  {
  	// Fake a pos for eg. hiding true cursor state from Steam.
 diff --git a/src/wlserver.hpp b/src/wlserver.hpp
-index 79a0723..8de2a6c 100644
+index 4adbd1c..b81371f 100644
 --- a/src/wlserver.hpp
 +++ b/src/wlserver.hpp
 @@ -128,6 +128,14 @@ struct wlserver_t {
