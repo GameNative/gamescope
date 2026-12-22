@@ -15,9 +15,11 @@ Touch stays app-side-mapped to pointer for now (no upstream virtual-touch
 protocol exists).
 
 A virtual pointer has two motion requests: a step (motion) and a position
-(motion_absolute). Both are heard: a position is a place on the output, 0..1
-on each axis, and reaches the focused window as a touch does — through the
-window's offset and scale, then clamped to its surface. The step sent with a
+(motion_absolute). Both are heard: a position is a place on the nested canvas
+the game is given (the -w/-h size), 0..1 on each axis. It reaches the focused
+window as a touch does: the canvas onto the output through the session's
+scaler and its bars, the window in the output through its offset and scale,
+then clamped to its surface. The step sent with a
 position is the one from the cursor to it (or from the last position while
 the pointer is locked), so a game that reads steps keeps turning its view.
 A locked pointer reads steps and keeps its own cursor: while one is locked the
@@ -28,7 +30,6 @@ game's own cursor and gamescope's stay in the same place.
 ---
 
 diff --git a/src/wlserver.cpp b/src/wlserver.cpp
-index fa57e2b..01cb4dd 100644
 --- a/src/wlserver.cpp
 +++ b/src/wlserver.cpp
 @@ -43,6 +43,8 @@
@@ -40,7 +41,7 @@ index fa57e2b..01cb4dd 100644
  #include <wlr/types/wlr_pointer_constraints_v1.h>
  #include <wlr/types/wlr_layer_shell_v1.h>
  #include <wlr/types/wlr_data_device.h>
-@@ -353,6 +355,15 @@ static void wlserver_handle_pointer_motion(struct wl_listener *listener, void *d
+@@ -353,6 +355,15 @@
  	wlserver_mousemotion(event->unaccel_dx, event->unaccel_dy, event->time_msec);
  }
  
@@ -56,7 +57,7 @@ index fa57e2b..01cb4dd 100644
  void wlserver_open_steam_menu( bool qam )
  {
  	gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( 0 );
-@@ -501,6 +512,7 @@ static void wlserver_handle_pointer_destroy(struct wl_listener *listener, void *
+@@ -501,6 +512,7 @@
  	struct wlserver_pointer *pointer = wl_container_of( listener, pointer, destroy );
  
  	wl_list_remove( &pointer->motion.link );
@@ -64,7 +65,7 @@ index fa57e2b..01cb4dd 100644
  	wl_list_remove( &pointer->button.link );
  	wl_list_remove( &pointer->axis.link );
  	wl_list_remove( &pointer->frame.link );
-@@ -558,6 +570,8 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
+@@ -558,6 +570,8 @@
  
  			pointer->motion.notify = wlserver_handle_pointer_motion;
  			wl_signal_add( &pointer->wlr->events.motion, &pointer->motion );
@@ -73,7 +74,7 @@ index fa57e2b..01cb4dd 100644
  			pointer->button.notify = wlserver_handle_pointer_button;
  			wl_signal_add( &pointer->wlr->events.button, &pointer->button );
  			pointer->axis.notify = wlserver_handle_pointer_axis;
-@@ -593,6 +607,27 @@ static void wlserver_new_input(struct wl_listener *listener, void *data)
+@@ -593,6 +607,27 @@
  
  static struct wl_listener new_input_listener = { .notify = wlserver_new_input };
  
@@ -101,7 +102,7 @@ index fa57e2b..01cb4dd 100644
  wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf)
  {
  	if (!wlr_surf)
-@@ -2285,6 +2320,21 @@ bool wlserver_init( void ) {
+@@ -2285,6 +2320,21 @@
  
  	wlr_data_device_manager_create(wlserver.display);
  
@@ -123,7 +124,7 @@ index fa57e2b..01cb4dd 100644
  	wlserver.xdg_shell = wlr_xdg_shell_create(wlserver.display, 3);
  	if (!wlserver.xdg_shell)
  	{
-@@ -3088,6 +3138,16 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
+@@ -3088,6 +3138,16 @@
  
  	if ( !wlserver_apply_constraint( &dx, &dy ) )
  	{
@@ -140,14 +141,18 @@ index fa57e2b..01cb4dd 100644
  		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
  		return;
  	}
-@@ -3133,6 +3193,49 @@ void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
+@@ -3133,6 +3193,59 @@
  	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
  }
  
-+// A position on the output, 0..1 on each axis, from a pointer that reports
-+// positions and not steps (the host's touchscreen, through the virtual
-+// pointer). It reaches the focused window as a touch does, so the cursor lands
-+// where the picture was touched whatever the window's size and place.
++void calc_scale_factor_scaler( GamescopeUpscaleScaler eScaler, float &out_scale_x, float &out_scale_y, float sourceWidth, float sourceHeight );
++
++// A position on the nested canvas the game is given, 0..1 on each axis, from
++// a pointer that reports positions and not steps (the host's touchscreen,
++// through the virtual pointer). The canvas is shown on the output through the
++// session's scaler, and the focused window sits in the output through its own
++// offset and scale: the position goes through both, as a touch does, so the
++// cursor lands where the picture was touched whatever the two sizes are.
 +void wlserver_mouseabsolute( double x, double y, uint32_t time )
 +{
 +	assert( wlserver_is_lock_held() );
@@ -155,8 +160,14 @@ index fa57e2b..01cb4dd 100644
 +	if ( wlserver.mouse_focus_surface == NULL )
 +		return;
 +
-+	double tx = ( x * g_nOutputWidth + focusedWindowOffsetX ) * focusedWindowScaleX;
-+	double ty = ( y * g_nOutputHeight + focusedWindowOffsetY ) * focusedWindowScaleY;
++	float flScaleX, flScaleY;
++	calc_scale_factor_scaler( g_wantedUpscaleScaler, flScaleX, flScaleY, g_nNestedWidth, g_nNestedHeight );
++
++	double tx = x * g_nNestedWidth * flScaleX + ( double( g_nOutputWidth ) - g_nNestedWidth * flScaleX ) / 2.0;
++	double ty = y * g_nNestedHeight * flScaleY + ( double( g_nOutputHeight ) - g_nNestedHeight * flScaleY ) / 2.0;
++
++	tx = ( tx + focusedWindowOffsetX ) * focusedWindowScaleX;
++	ty = ( ty + focusedWindowOffsetY ) * focusedWindowScaleY;
 +
 +	auto [nWidth, nHeight] = wlserver_get_cursor_bounds();
 +	tx = std::clamp( tx, 0.0, std::max( nWidth - 0.1, 0.0 ) );
@@ -225,3 +236,4 @@ index 4adbd1c..b81371f 100644
  void wlserver_mousebutton( int button, bool press, uint32_t time );
  void wlserver_mousewheel( double x, double y, uint32_t time );
  bool wlserver_input_held();
+
